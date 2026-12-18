@@ -1,2 +1,3 @@
 /target
-/target
+/host-tests/target
+/tools/repo-gen/target

@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 // The VMware backdoor ABI needs values in EAX, EBX, ECX and EDX. LLVM reserves
 // RBX, so this tiny helper does the register shuffling in assembly and copies
-// the three result registers to the caller-provided array.
+// the four result registers to the caller-provided array.
 core::arch::global_asm!(
     ".global mvp_vm_backdoor",
     ".type mvp_vm_backdoor, @function",
@@ -20,6 +20,7 @@ core::arch::global_asm!(
     "mov [r12], eax",
     "mov [r12 + 4], ebx",
     "mov [r12 + 8], ecx",
+    "mov [r12 + 12], edx",
     "pop r12",
     "pop rbx",
     "ret",
@@ -27,7 +28,7 @@ core::arch::global_asm!(
 );
 
 extern "C" {
-    /// `result` receives EAX, EBX and ECX after the backdoor call.
+    /// `result` receives EAX, EBX, ECX and EDX after the backdoor call.
     fn mvp_vm_backdoor(command: u32, argument: u32, result: *mut u32);
 }
 
@@ -46,6 +47,7 @@ const VMMOUSE_VERSION: u32 = 0x3442_554A;
 const VMMOUSE_ERROR: u32 = 0xFFFF_0000;
 const VMMOUSE_RELATIVE: u32 = 0x0001_0000;
 const VMMOUSE_LEFT_BUTTON: u32 = 0x20;
+const VMMOUSE_RIGHT_BUTTON: u32 = 0x10;
 
 static SCREEN_W: AtomicU32 = AtomicU32::new(1280);
 static SCREEN_H: AtomicU32 = AtomicU32::new(720);
@@ -55,26 +57,40 @@ static CUR_Y: AtomicI32 = AtomicI32::new(360);
 static LEFT_DOWN: AtomicBool = AtomicBool::new(false);
 static LEFT_PRESSED_EDGE: AtomicBool = AtomicBool::new(false);
 static LEFT_RELEASED_EDGE: AtomicBool = AtomicBool::new(false);
+static RIGHT_DOWN: AtomicBool = AtomicBool::new(false);
+static RIGHT_PRESSED_EDGE: AtomicBool = AtomicBool::new(false);
 static DIRTY: AtomicBool = AtomicBool::new(true);
 
 static PS2_PACKET: [AtomicU8; 3] = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
 static PS2_CYCLE: AtomicU8 = AtomicU8::new(0);
 
+/// IntelliMouse mode: the device sends a 4th byte carrying the wheel delta.
+static PS2_WHEEL: AtomicBool = AtomicBool::new(false);
+
 static VMMOUSE_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
-/// Perform a VMware backdoor call and return EAX, EBX and ECX.
+/// Wheel notches accumulated since the last `take_state`, positive is up.
+static WHEEL: AtomicI32 = AtomicI32::new(0);
+
+/// Perform a VMware backdoor call and return EAX, EBX, ECX and EDX.
 #[inline]
-unsafe fn vm_call(command: u32, argument: u32) -> (u32, u32, u32) {
-    let mut result = [0u32; 3];
+unsafe fn vm_call(command: u32, argument: u32) -> (u32, u32, u32, u32) {
+    let mut result = [0u32; 4];
     unsafe {
         mvp_vm_backdoor(command, argument, result.as_mut_ptr());
     }
-    (result[0], result[1], result[2])
+    (result[0], result[1], result[2], result[3])
+}
+
+/// Enable or disable 4-byte PS/2 packets after the IntelliMouse negotiation.
+pub fn set_ps2_wheel(enabled: bool) {
+    PS2_WHEEL.store(enabled, Ordering::Release);
+    PS2_CYCLE.store(0, Ordering::Release);
 }
 
 /// Detect and enable the VMware/QEMU absolute pointer, if it is present.
 unsafe fn probe_vmmouse() {
-    let (_, magic, _) = unsafe { vm_call(CMD_GET_VERSION, 0) };
+    let (_, magic, _, _) = unsafe { vm_call(CMD_GET_VERSION, 0) };
     if magic != VMMOUSE_MAGIC {
         crate::serial_println!("INPUT: no VMware backdoor, using PS/2 mouse");
         return;
@@ -82,14 +98,14 @@ unsafe fn probe_vmmouse() {
 
     // Ask the device to identify itself: this queues VMMOUSE_VERSION.
     let _ = unsafe { vm_call(CMD_ABSPOINTER_COMMAND, ARG_READ_ID) };
-    let (status, _, _) = unsafe { vm_call(CMD_ABSPOINTER_STATUS, 0) };
+    let (status, _, _, _) = unsafe { vm_call(CMD_ABSPOINTER_STATUS, 0) };
     let queue_len = status & 0xFFFF;
     if queue_len == 0 || (status & 0xFFFF_0000) == VMMOUSE_ERROR {
         crate::serial_println!("INPUT: backdoor present, no absolute pointer; using PS/2");
         return;
     }
 
-    let (version, _, _) = unsafe { vm_call(CMD_ABSPOINTER_DATA, 1) };
+    let (version, _, _, _) = unsafe { vm_call(CMD_ABSPOINTER_DATA, 1) };
     if version != VMMOUSE_VERSION {
         let _ = unsafe { vm_call(CMD_ABSPOINTER_COMMAND, ARG_DISABLE) };
         crate::serial_println!(
@@ -147,9 +163,20 @@ fn set_left_button(down: bool) {
     }
 }
 
-/// Feed one byte from the PS/2 auxiliary port into the 3-byte packet parser.
+/// Right button: opens the context menus.
+fn set_right_button(down: bool) {
+    let was_down = RIGHT_DOWN.swap(down, Ordering::AcqRel);
+    if down && !was_down {
+        RIGHT_PRESSED_EDGE.store(true, Ordering::Release);
+        DIRTY.store(true, Ordering::Release);
+    }
+}
+
+/// Feed one byte from the PS/2 auxiliary port into the packet parser.
 ///
 /// This is called from the IRQ12 handler and must stay short and non-blocking.
+/// After the IntelliMouse negotiation the packet is four bytes long and the
+/// last one carries the wheel delta.
 pub fn ps2_feed(byte: u8) {
     // QEMU/VMware emit a fake PS/2 packet (dx=1, buttons=0) for every
     // absolute-pointer event; those bytes are only an IRQ12 wake-up, not real
@@ -158,6 +185,8 @@ pub fn ps2_feed(byte: u8) {
     if VMMOUSE_AVAILABLE.load(Ordering::Acquire) {
         return;
     }
+
+    let wheel = PS2_WHEEL.load(Ordering::Acquire);
 
     match PS2_CYCLE.load(Ordering::Acquire) {
         0 => {
@@ -172,22 +201,45 @@ pub fn ps2_feed(byte: u8) {
             PS2_PACKET[1].store(byte, Ordering::Relaxed);
             PS2_CYCLE.store(2, Ordering::Release);
         }
-        _ => {
+        2 => {
             PS2_PACKET[2].store(byte, Ordering::Relaxed);
-            PS2_CYCLE.store(0, Ordering::Release);
-
-            let flags = PS2_PACKET[0].load(Ordering::Relaxed);
-            let dx = PS2_PACKET[1].load(Ordering::Relaxed) as i8 as i32;
-            let dy = PS2_PACKET[2].load(Ordering::Relaxed) as i8 as i32;
-
-            let x = CUR_X.load(Ordering::Acquire);
-            let y = CUR_Y.load(Ordering::Acquire);
-            if (flags & 0xC0) == 0 {
-                set_pos(x + dx * 2, y - dy * 2);
+            if wheel {
+                PS2_CYCLE.store(3, Ordering::Release);
+            } else {
+                PS2_CYCLE.store(0, Ordering::Release);
+                finish_ps2_packet();
             }
-            set_left_button((flags & 0x01) != 0);
+        }
+        _ => {
+            PS2_CYCLE.store(0, Ordering::Release);
+            finish_ps2_packet();
+            // The low nibble is a 4-bit two's complement wheel delta, but the
+            // device reports it with the opposite sign to the REL_WHEEL
+            // convention: a negative value means the wheel turned away from
+            // the user. Linux (drivers/input/mouse/psmouse-base.c, PSMOUSE_IMPS)
+            // and QEMU both negate it, so `WHEEL` keeps positive for up.
+            let delta = -((byte << 4) as i8 >> 4);
+            if delta != 0 {
+                WHEEL.fetch_add(i32::from(delta), Ordering::Relaxed);
+                DIRTY.store(true, Ordering::Release);
+            }
         }
     }
+}
+
+/// Movement and buttons of the packet held in `PS2_PACKET`.
+fn finish_ps2_packet() {
+    let flags = PS2_PACKET[0].load(Ordering::Relaxed);
+    let dx = PS2_PACKET[1].load(Ordering::Relaxed) as i8 as i32;
+    let dy = PS2_PACKET[2].load(Ordering::Relaxed) as i8 as i32;
+
+    let x = CUR_X.load(Ordering::Acquire);
+    let y = CUR_Y.load(Ordering::Acquire);
+    if (flags & 0xC0) == 0 {
+        set_pos(x + dx * 2, y - dy * 2);
+    }
+    set_left_button((flags & 0x01) != 0);
+    set_right_button((flags & 0x02) != 0);
 }
 
 /// Drain the absolute pointer queue. Called from the main loop, not from IRQ.
@@ -197,7 +249,7 @@ pub fn poll_absolute() {
     }
 
     for _ in 0..64 {
-        let (status, _, _) = unsafe { vm_call(CMD_ABSPOINTER_STATUS, 0) };
+        let (status, _, _, _) = unsafe { vm_call(CMD_ABSPOINTER_STATUS, 0) };
         if (status & 0xFFFF_0000) == VMMOUSE_ERROR {
             disable_vmmouse("status error");
             return;
@@ -206,7 +258,7 @@ pub fn poll_absolute() {
             return;
         }
 
-        let (flags, x, y) = unsafe { vm_call(CMD_ABSPOINTER_DATA, 4) };
+        let (flags, x, y, z) = unsafe { vm_call(CMD_ABSPOINTER_DATA, 4) };
         if (flags & 0xFFFF_0000) == VMMOUSE_ERROR {
             disable_vmmouse("data error");
             return;
@@ -224,7 +276,17 @@ pub fn poll_absolute() {
             set_pos(px, py);
         }
 
+        // The fourth data word carries the wheel delta. The backdoor reports
+        // negative z when the wheel turns away from the user, so flip it to
+        // match the PS/2 convention used by `WHEEL` (positive is up).
+        let wheel = -(z as i32);
+        if wheel != 0 {
+            WHEEL.fetch_add(wheel, Ordering::Relaxed);
+            DIRTY.store(true, Ordering::Release);
+        }
+
         set_left_button((flags & VMMOUSE_LEFT_BUTTON) != 0);
+        set_right_button((flags & VMMOUSE_RIGHT_BUTTON) != 0);
     }
 }
 
@@ -236,8 +298,21 @@ pub struct MouseState {
     pub left_down: bool,
     pub left_pressed: bool,
     pub left_released: bool,
+    /// Right button: press edge opens a context menu.
+    pub right_pressed: bool,
+    /// Wheel notches since the previous snapshot; positive is up.
+    pub wheel: i32,
     /// True when the position or a button changed since the previous snapshot.
     pub moved: bool,
+}
+
+/// Cursor position without touching the one-shot edges. Used by the UI pump
+/// that repaints while a page load waits for the network.
+pub fn cursor() -> (usize, usize) {
+    (
+        CUR_X.load(Ordering::Acquire).max(0) as usize,
+        CUR_Y.load(Ordering::Acquire).max(0) as usize,
+    )
 }
 
 /// Read the current mouse state and atomically clear the one-shot edges.
@@ -248,6 +323,8 @@ pub fn take_state() -> MouseState {
         left_down: LEFT_DOWN.load(Ordering::Acquire),
         left_pressed: LEFT_PRESSED_EDGE.swap(false, Ordering::AcqRel),
         left_released: LEFT_RELEASED_EDGE.swap(false, Ordering::AcqRel),
+        right_pressed: RIGHT_PRESSED_EDGE.swap(false, Ordering::AcqRel),
+        wheel: WHEEL.swap(0, Ordering::AcqRel),
         moved: DIRTY.swap(false, Ordering::AcqRel),
     }
 }

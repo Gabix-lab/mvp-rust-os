@@ -8,18 +8,39 @@
 //!   * render the desktop and enter an interrupt-driven event loop.
 
 #![feature(abi_x86_interrupt)]
+#![feature(alloc_error_handler)]
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+mod allocator;
+mod block;
+mod browser;
+mod disk;
 mod desktop;
+mod font;
 mod input;
+mod keyboard;
+mod net;
+mod pkg;
+mod png;
 mod serial;
+mod text;
+mod ui;
+mod util;
+mod vfs;
+mod virtio;
+
+#[global_allocator]
+static ALLOCATOR: allocator::BumpAllocator = allocator::BumpAllocator;
 
 use bootloader_api::config::Mapping;
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
 use core::arch::asm;
 use core::mem::size_of;
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
@@ -242,23 +263,52 @@ fn ps2_write_mouse(command: u8) -> bool {
     false
 }
 
-unsafe fn init_ps2_mouse() {
+/// Read one byte the mouse device has queued (the reply to 0xF2, for example).
+fn ps2_read_mouse_byte() -> Option<u8> {
+    if !ps2_wait_output_full() {
+        return None;
+    }
+    Some(unsafe { serial::inb(0x60) })
+}
+
+fn ps2_write_keyboard(command: u8) -> bool {
+    if !ps2_wait_input_empty() {
+        return false;
+    }
     unsafe {
-        serial::outb(0x64, 0xAD); // disable keyboard port
+        serial::outb(0x60, command);
+    }
+    for _ in 0..4 {
+        if !ps2_wait_output_full() {
+            return false;
+        }
+        match unsafe { serial::inb(0x60) } {
+            0xFA => return true,
+            0xFE => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+unsafe fn init_ps2() {
+    unsafe {
+        serial::outb(0x64, 0xAD); // disable keyboard port while configuring
         serial::outb(0x64, 0xA7); // disable mouse port
     }
     ps2_flush_output();
 
-    // Enable the auxiliary interrupt in the 8042 configuration byte.
+    // Enable IRQ1 and IRQ12 and both clocks in the 8042 configuration byte.
     if ps2_wait_input_empty() {
         unsafe {
             serial::outb(0x64, 0x20);
         }
         if ps2_wait_output_full() {
             let mut config = unsafe { serial::inb(0x60) };
+            config |= 0x01; // IRQ1 on keyboard data
             config |= 0x02; // IRQ12 on mouse data
+            config &= !0x10; // keyboard clock enabled
             config &= !0x20; // mouse clock enabled
-            config |= 0x10; // keyboard clock disabled
             if ps2_wait_input_empty() {
                 unsafe {
                     serial::outb(0x64, 0x60);
@@ -274,11 +324,34 @@ unsafe fn init_ps2_mouse() {
     ps2_flush_output();
 
     unsafe {
+        serial::outb(0x64, 0xAE); // enable keyboard port
         serial::outb(0x64, 0xA8); // enable auxiliary port
     }
 
+    let _ = ps2_write_keyboard(0xF4); // enable keyboard scanning
+    ps2_flush_output();
+
     let _ = ps2_write_mouse(0xF5); // disable data reporting while configuring
     let _ = ps2_write_mouse(0xF6); // set defaults
+
+    // IntelliMouse negotiation: three magic sample rates, then the device id.
+    // A wheel device answers 0x03 (or 0x04 for five buttons) and switches to
+    // four-byte packets; anything else keeps the plain three-byte format.
+    let wheel = ps2_write_mouse(0xF3)
+        && ps2_write_mouse(200)
+        && ps2_write_mouse(0xF3)
+        && ps2_write_mouse(100)
+        && ps2_write_mouse(0xF3)
+        && ps2_write_mouse(80)
+        && ps2_write_mouse(0xF2)
+        && matches!(ps2_read_mouse_byte(), Some(0x03 | 0x04));
+    input::set_ps2_wheel(wheel);
+    if wheel {
+        serial_println!("INPUT: PS/2 mouse wheel enabled (4-byte packets)");
+    } else {
+        serial_println!("INPUT: PS/2 mouse has no wheel (3-byte packets)");
+    }
+
     let _ = ps2_write_mouse(0xF3);
     let _ = ps2_write_mouse(200); // 200 samples per second
     let _ = ps2_write_mouse(0xF4); // enable data reporting
@@ -288,6 +361,14 @@ unsafe fn init_ps2_mouse() {
 // ---------------------------------------------------------------------------
 // Interrupt handlers
 // ---------------------------------------------------------------------------
+
+/// PIT tick counter, incremented at 200 Hz by the timer IRQ.
+static TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds since boot, derived from the PIT tick counter.
+pub fn millis() -> u64 {
+    TICKS.load(Ordering::Relaxed) * 5
+}
 
 fn eoi_master() {
     unsafe {
@@ -319,14 +400,17 @@ extern "x86-interrupt" fn ignore_irq(_frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn timer_irq(_frame: InterruptStackFrame) {
+    TICKS.fetch_add(1, Ordering::Relaxed);
     eoi_master();
 }
 
 extern "x86-interrupt" fn keyboard_irq(_frame: InterruptStackFrame) {
-    // The keyboard is disabled, but drain the shared 8042 buffer just in case.
     let status = unsafe { serial::inb(0x64) };
     if (status & 0x01) != 0 {
-        let _ = unsafe { serial::inb(0x60) };
+        let byte = unsafe { serial::inb(0x60) };
+        if (status & 0x20) == 0 {
+            keyboard::handle_scancode(byte);
+        }
     }
     eoi_master();
 }
@@ -382,38 +466,110 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     );
 
     input::init(info.width, info.height);
+    vfs::init();
+
+    if let Some(offset) = boot_info.physical_memory_offset.into_option() {
+        block::init(offset, &boot_info.memory_regions);
+    } else {
+        serial_println!("DISK: physical memory mapping unavailable");
+    }
+    disk::init();
+
+    pkg::init();
     let mut desktop = desktop::Desktop::new(info);
+
+    if let Some(offset) = boot_info.physical_memory_offset.into_option() {
+        net::init(offset, &boot_info.memory_regions);
+    } else {
+        serial_println!("NET: physical memory mapping unavailable");
+    }
 
     unsafe {
         install_idt();
         init_pic();
         init_pit();
-        init_ps2_mouse();
+        init_ps2();
 
-        // Unmask IRQ0 (timer), IRQ2 (PIC cascade) and IRQ12 (mouse).
-        serial::outb(PIC1_DATA, 0xFA);
+        // Unmask IRQ0 (timer), IRQ1 (keyboard), IRQ2 (PIC cascade) and
+        // IRQ12 (mouse).
+        serial::outb(PIC1_DATA, 0xF8);
         serial::outb(PIC2_DATA, 0xEF);
         asm!("sti", options(nostack));
     }
     serial_println!("RUST OS: interrupts enabled, desktop ready");
 
     let state = input::take_state();
-    desktop.render_full(buffer, state.x, state.y);
+    // Draw everything off-screen first, then blit finished rectangles to the
+    // framebuffer. Without this, partial redraws (cursor erase, layered window
+    // painting) are visible on screen and read as flicker.
+    let back: &'static mut [u8] = alloc::vec![0u8; buffer.len()].leak();
+    desktop.render_full(back, state.x, state.y);
+    desktop.present(buffer, back);
+
+    // The desktop and the framebuffer are handed to the UI pump as raw
+    // pointers: a page load blocks inside the network client, and the pump
+    // repaints from there so the screen never freezes mid-request.
+    let desktop_ptr: *mut desktop::Desktop =
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(desktop));
+    ui::register(
+        desktop_ptr,
+        back.as_mut_ptr(),
+        back.len(),
+        buffer.as_mut_ptr(),
+        buffer.len(),
+    );
+    net::set_pump_hook(ui::pump);
 
     loop {
         unsafe {
             asm!("hlt", options(nostack));
         }
 
-        input::poll_absolute();
-        let state = input::take_state();
-        if !state.moved && !state.left_pressed && !state.left_released {
-            continue;
+        let now = millis();
+        net::poll(now);
+        disk::poll(now);
+
+        // Every borrow of the desktop is short-lived: the fetch below must not
+        // hold one while the pump paints.
+        let desktop = unsafe { &mut *desktop_ptr };
+        while let Some(key) = keyboard::pop() {
+            desktop.on_key(key);
         }
 
-        desktop.on_mouse(&state);
-        if !desktop.render_damage(buffer, state.x, state.y) && state.moved {
-            desktop.draw_cursor(buffer, state.x, state.y);
+        input::poll_absolute();
+        let state = input::take_state();
+        if state.moved || state.left_pressed || state.left_released || state.wheel != 0 {
+            desktop.on_mouse(&state);
+        }
+
+        desktop.tick(now);
+        if desktop.shutdown_requested() {
+            disk::flush();
+            serial_println!("POWER: ACPI shutdown");
+            unsafe {
+                serial::outw(0x604, 0x2000);
+            }
+            halt_forever();
+        }
+
+        let pending = desktop.take_browser_request();
+        let damaged = desktop.render_damage(back, state.x, state.y);
+        if damaged {
+            desktop.present(buffer, back);
+        }
+
+        // Run the page load outside any desktop borrow so the pump may paint.
+        if let Some(request) = pending {
+            ui::set_active(true);
+            net::clear_abort();
+            let result = browser::load(&request.target, "/");
+            ui::set_active(false);
+            let desktop = unsafe { &mut *desktop_ptr };
+            desktop.finish_browser_request(request, result);
+            desktop.tick(now);
+            if desktop.render_damage(back, state.x, state.y) {
+                desktop.present(buffer, back);
+            }
         }
     }
 }
@@ -421,5 +577,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     serial_println!("KERNEL PANIC: {}", info);
+    halt_forever()
+}
+
+#[alloc_error_handler]
+fn alloc_error(layout: core::alloc::Layout) -> ! {
+    serial_println!("KERNEL PANIC: allocation failed for {:?}", layout);
     halt_forever()
 }

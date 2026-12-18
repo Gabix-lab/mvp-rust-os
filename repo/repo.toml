@@ -1,0 +1,30 @@
+repo = "mvp"
+
+[[packages]]
+name = "netbase"
+version = "1.0-1"
+description = "Network configuration and support files"
+size_kb = 3
+url = "netbase-1.0-1.pkg.tar"
+sha256 = "d4057ceed4bff8cf5b15c7b7033885c2ca95c4aa19ae4e037a1da0d6016fd472"
+depends = []
+files = [
+    "/usr/lib/libnet.so",
+    "/etc/net.conf",
+]
+
+[[packages]]
+name = "firefox"
+version = "128.0-1"
+description = "Default web browser with HTML/HTTP rendering"
+size_kb = 7
+url = "firefox-128.0-1.pkg.tar"
+sha256 = "b37fe5c283bcccabe6aaafc489ace5da5f3186366476b18e55801126ce9e7695"
+depends = ["netbase"]
+files = [
+    "/usr/bin/firefox",
+    "/usr/share/firefox/start.html",
+    "/usr/share/applications/firefox.desktop",
+    "/etc/profile.d/browser.sh",
+    "/etc/xdg/mimeapps.list",
+]

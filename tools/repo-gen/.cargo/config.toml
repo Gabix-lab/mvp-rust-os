@@ -1,0 +1,3 @@
+[build]
+# This helper runs on the host, not on x86_64-unknown-none.
+target = "x86_64-unknown-linux-gnu"

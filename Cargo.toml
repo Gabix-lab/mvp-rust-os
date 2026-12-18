@@ -1,11 +1,32 @@
 [package]
 name = "mvp_os"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
 bootloader_api = "0.11"
+smoltcp = { version = "0.14", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-dhcpv4",
+    "proto-dns",
+    "socket-tcp",
+    "socket-icmp",
+    "socket-dhcpv4",
+    "socket-dns",
+    "socket-udp",
+] }
+tar-no-std = { version = "0.6", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.11", default-features = false }
+spin = "0.12"
+libm = "0.2"
+ab_glyph = { version = "0.2", default-features = false, features = ["libm"] }
 
 [profile.dev]
 opt-level = 2
+overflow-checks = false
+
+[profile.release]
+opt-level = 3
 overflow-checks = false
